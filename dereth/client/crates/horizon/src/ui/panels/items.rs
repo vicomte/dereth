@@ -76,8 +76,7 @@ impl Windows {
                 if ctx.input.pad.mode.is_some() {
                     self.open_item_menu(it, r);
                 } else {
-                    out.requests.push(UiRequest::Select(it.id));
-                    out.requests.push(UiRequest::Examine(it.id));
+                    self.examine_item(it.id, ctx, state, out);
                 }
             }
         }

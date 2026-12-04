@@ -7,10 +7,11 @@ use dereth_client_contract::UiRequest;
 use super::{WindowId, Windows};
 use crate::art::Family;
 use crate::draw::Rect;
-use crate::ui::game::{ExaminePane, GameState};
+use crate::ui::game::{ExaminePane, Examined, GameState};
 use crate::ui::kit::{self, Ctx};
 use crate::ui::paint::{Align, Painter, TextStyle};
 use crate::ui::Outcome;
+use dereth_primitives::ObjectId;
 
 /// The inscription box's keyboard focus id.
 const INSCRIPTION_FIELD: u32 = 70;
@@ -29,6 +30,12 @@ const INSCRIPTION_SIGNATURE: f32 = 18.0;
 /// The most characters an inscription holds, as the game's inscription box takes them. Its
 /// lines are not counted: Enter starts a new one while there is room for the character.
 const INSCRIPTION_MAX: usize = 300;
+
+/// What a window shows while the game's appraisal has not come.
+fn examining(p: &mut Painter<'_>, ctx: &Ctx<'_>, body: Rect) {
+    let dim = TextStyle::new(Family::Body, 13.0, ctx.colours.dim()).edge(ctx.colours.edge());
+    p.text_in(&dim, body, Align::Centre, "Examining...");
+}
 
 /// The colours of the description's blocks: plain, raised by magic (green), lowered (red), and
 /// unknown (yellow), as the game's own pane colours them.
@@ -57,10 +64,17 @@ impl Windows {
         if state.examine_closed {
             self.close(WindowId::Examine);
         }
+        self.forget_closed_copies();
         let target = state.target.as_ref().map(|t| t.id);
         if target != self.examine_last_target {
             self.examine_last_target = target;
-            if self.is_open(WindowId::Examine) {
+            // The selection an Alt-click in the world made is the read-only window's, not this
+            // window's to follow.
+            let copied = target.is_some() && target == self.copy_target;
+            if target.is_some() && !copied {
+                self.copy_target = None;
+            }
+            if self.is_open(WindowId::Examine) && !copied {
                 match target {
                     Some(id) if state.examined.as_ref().is_none_or(|e| e.id != id) => {
                         out.requests.push(UiRequest::Examine(id));
@@ -68,6 +82,87 @@ impl Windows {
                     Some(_) => {}
                     None => self.close(WindowId::Examine),
                 }
+            }
+        }
+    }
+
+    /// A right-click on an item: it selects the item and examines it in the examine window; with
+    /// Alt held it opens a read-only examine window on it instead, selecting nothing, so the
+    /// examine window (which follows the selection) is left as it is.
+    pub(super) fn examine_item(
+        &mut self,
+        id: ObjectId,
+        ctx: &Ctx<'_>,
+        state: &GameState,
+        out: &mut Outcome,
+    ) {
+        if !ctx.input.alt {
+            out.requests.push(UiRequest::Select(id));
+            out.requests.push(UiRequest::Examine(id));
+            return;
+        }
+        if id.0 == 0 {
+            return;
+        }
+        self.open(WindowId::ExamineCopy(id.0), ctx.time);
+        // The game is asked about the object unless a window already shows its appraisal. The
+        // main window's own appraisal is of another object, so it is neither dropped nor
+        // replaced.
+        let held = state.examine_copies.iter().any(|e| e.id == id)
+            || state.examined.as_ref().is_some_and(|e| e.id == id);
+        if !held && !self.copy_pending.contains(&id) {
+            out.requests.push(UiRequest::Examine(id));
+            self.copy_pending.push(id);
+        }
+    }
+
+    /// Open a read-only examine window on `id` when the frame starts, for an examination the
+    /// game began with Alt held (a click in the world); its selection is not followed by the main
+    /// examine window.
+    pub fn open_examine_copy(&mut self, id: ObjectId) {
+        if id.0 != 0 {
+            self.pending.push(WindowId::ExamineCopy(id.0));
+            self.copy_target = Some(id);
+        }
+    }
+
+    /// The objects the open read-only examine windows show.
+    #[must_use]
+    pub fn examine_copies(&self) -> Vec<ObjectId> {
+        self.order
+            .iter()
+            .filter_map(|id| match id {
+                WindowId::ExamineCopy(n) if self.is_open(*id) => Some(ObjectId(*n)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the game's examination of `object`, just begun, is one a read-only examine window
+    /// asked for. Asks made before it are answered too: the game started them first.
+    pub fn take_copy_examination(&mut self, object: ObjectId) -> bool {
+        match self.copy_pending.iter().position(|&o| o == object) {
+            Some(i) => {
+                self.copy_pending.drain(..=i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A closed read-only examine window is gone: it keeps no place, scroll or turn in the order.
+    fn forget_closed_copies(&mut self) {
+        let closed: Vec<WindowId> = self
+            .states
+            .iter()
+            .filter(|(id, s)| matches!(id, WindowId::ExamineCopy(_)) && !s.open)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            self.states.remove(&id);
+            self.order.retain(|w| *w != id);
+            if let WindowId::ExamineCopy(n) = id {
+                self.copy_scrolls.remove(&n);
             }
         }
     }
@@ -80,13 +175,52 @@ impl Windows {
         body: Rect,
         out: &mut Outcome,
     ) {
-        let k = p.scale;
         let Some(e) = &state.examined else {
-            let dim =
-                TextStyle::new(Family::Body, 13.0, ctx.colours.dim()).edge(ctx.colours.edge());
-            p.text_in(&dim, body, Align::Centre, "Examining...");
+            examining(p, ctx, body);
             return;
         };
+        let mut scroll = self.examine_scroll;
+        self.examine_pane(p, ctx, state, e, body, Some(out), &mut scroll);
+        self.examine_scroll = scroll;
+    }
+
+    /// A read-only examine window, on object `n`: the appraisal as the examine window shows it,
+    /// an inscription shown and never written, and nothing asked of the game.
+    pub(super) fn examine_copy(
+        &mut self,
+        p: &mut Painter<'_>,
+        ctx: &mut Ctx<'_>,
+        state: &GameState,
+        n: u32,
+        body: Rect,
+    ) {
+        let Some(e) = state.examine_copies.iter().find(|e| e.id.0 == n) else {
+            examining(p, ctx, body);
+            return;
+        };
+        let e = Examined {
+            inscription_editable: false,
+            ..e.clone()
+        };
+        let mut scroll = self.copy_scrolls.get(&n).copied().unwrap_or(0.0);
+        self.examine_pane(p, ctx, state, &e, body, None, &mut scroll);
+        self.copy_scrolls.insert(n, scroll);
+    }
+
+    /// The examine pane of `e` in `body`, scrolled by `scroll`. With no `out` it is read only: the
+    /// inscription box is neither drawn nor committed.
+    #[allow(clippy::too_many_arguments)]
+    fn examine_pane(
+        &mut self,
+        p: &mut Painter<'_>,
+        ctx: &mut Ctx<'_>,
+        state: &GameState,
+        e: &Examined,
+        body: Rect,
+        out: Option<&mut Outcome>,
+        scroll: &mut f32,
+    ) {
+        let k = p.scale;
         // The heading: the icon and the name, as item details open.
         let head = Rect::new(
             body.x + 8.0 * k,
@@ -143,16 +277,18 @@ impl Windows {
         } else {
             (0.0, 0.0)
         };
-        if band > 0.0 {
-            let r = Rect::new(
-                body.x + 10.0 * k,
-                body.bottom() + sink - band,
-                body.w - 20.0 * k,
-                band,
-            );
-            self.inscription_box(p, ctx, e, &state.name, r, out);
-        } else {
-            self.leave_inscription(out);
+        if let Some(out) = out {
+            if band > 0.0 {
+                let r = Rect::new(
+                    body.x + 10.0 * k,
+                    body.bottom() + sink - band,
+                    body.w - 20.0 * k,
+                    band,
+                );
+                self.inscription_box(p, ctx, e, &state.name, r, out);
+            } else {
+                self.leave_inscription(out);
+            }
         }
         // The rest scrolls.
         let area = Rect::new(
@@ -216,7 +352,7 @@ impl Windows {
         }
         #[allow(clippy::cast_precision_loss)]
         let content = lh * lines.len() as f32;
-        let offset = kit::scroll(p, ctx, area, content, &mut self.examine_scroll);
+        let offset = kit::scroll(p, ctx, area, content, scroll);
         // While the pane scrolls, its values stop short of the bar.
         let bar = if content > area.h {
             kit::scrollbar_width(p).map_or(12.0 * k, |w| (w + 6.0) * k)

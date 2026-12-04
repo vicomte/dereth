@@ -586,6 +586,9 @@ pub struct GameState {
     pub link_quiet: Option<f64>,
     /// The object being examined, once the game's appraisal of it has come.
     pub examined: Option<Examined>,
+    /// What each read-only examine window an Alt-click opened shows, once the game's appraisal of
+    /// its object has come.
+    pub examine_copies: Vec<Examined>,
     /// An examine was asked for since the last frame: the window opens.
     pub examine_opened: bool,
     /// The game asked for the examine window to close (the examine key again).

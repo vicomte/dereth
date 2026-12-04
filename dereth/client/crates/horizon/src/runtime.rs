@@ -1083,13 +1083,29 @@ impl HorizonFrontEnd {
             if let Some((id, serial)) = view.examine_request() {
                 if serial != self.examine_serial {
                     self.examine_serial = serial;
-                    self.examining = Some(id);
-                    state.examine_opened = true;
+                    // One a read-only examine window asked for is its own; one begun with Alt
+                    // held (a click in the world) opens a read-only window; any other is the
+                    // examine window's.
+                    if !self.ui.windows.take_copy_examination(id) {
+                        if self.frame_input.alt {
+                            self.ui.windows.open_examine_copy(id);
+                        } else {
+                            self.examining = Some(id);
+                            state.examine_opened = true;
+                        }
+                    }
                 }
             }
             state.examined = self
                 .examining
                 .and_then(|id| crate::state::examined(&view, id));
+            state.examine_copies = self
+                .ui
+                .windows
+                .examine_copies()
+                .into_iter()
+                .filter_map(|id| crate::state::examined(&view, id))
+                .collect();
             state.examine_closed = std::mem::take(&mut self.examine_close);
             state.book_session = view.book_session();
             let book = view.open_book();
