@@ -70,6 +70,9 @@ pub enum WindowId {
     /// A plugin's window, by its number in the plugins' seat
     /// ([`crate::ui::plugins::PluginSeat::number_of`]).
     Plugin(u32),
+    /// A read-only examine window, opened by an Alt-click, by the id of the object it shows: one
+    /// to an object, beside the main one and apart from it.
+    ExamineCopy(u32),
 }
 
 impl WindowId {
@@ -143,6 +146,7 @@ impl WindowId {
             Self::Vitae => "Vitae",
             Self::Burden => "Burden",
             Self::Plugin(_) => "Plugin",
+            Self::ExamineCopy(_) => "Examine (read only)",
         }
     }
 
@@ -178,6 +182,12 @@ impl WindowId {
                 #[allow(clippy::cast_precision_loss)]
                 let step = (n % 8) as f32 * 32.0;
                 ((400.0, 254.0), (320.0 + step, 200.0 + step))
+            }
+            // Left of the main examine window, each a step further left and down by its object.
+            Self::ExamineCopy(n) => {
+                #[allow(clippy::cast_precision_loss)]
+                let step = (n % 8) as f32 * 32.0;
+                ((440.0, 514.0), (720.0 - step, 160.0 + step))
             }
         };
         ((w, kit::BODY_TOP + below), at)
@@ -436,6 +446,14 @@ pub struct Windows {
     /// How far the examine window's text is scrolled, and the selection it last followed.
     examine_scroll: f32,
     examine_last_target: Option<dereth_primitives::ObjectId>,
+    /// How far each read-only examine window's text is scrolled, by its object.
+    copy_scrolls: std::collections::HashMap<u32, f32>,
+    /// The objects read-only examine windows asked the game to appraise, oldest first, until the
+    /// game's examination of each starts: those examinations are theirs, not the main window's.
+    copy_pending: Vec<dereth_primitives::ObjectId>,
+    /// An object a read-only examine window took from an Alt-click in the world: its selection,
+    /// when it comes, is not followed by the main examine window.
+    copy_target: Option<dereth_primitives::ObjectId>,
     /// The inscription being written, the item it is for, and whether its box had the keyboard
     /// last frame (it is committed when the box lets the keyboard go).
     inscription_edit: String,
@@ -957,6 +975,7 @@ impl Windows {
                 WindowId::Vitae => self.vitae(p, ctx, state, body),
                 WindowId::Burden => self.burden(p, ctx, state, body),
                 WindowId::Plugin(n) => self.plugin_window(p, ctx, n, body),
+                WindowId::ExamineCopy(n) => self.examine_copy(p, ctx, state, n, body),
             }
         }
         ctx.input.occluders.clear();
@@ -1619,8 +1638,7 @@ impl Windows {
                 if ctx.input.pad.mode.is_some() {
                     self.open_item_menu(it, r);
                 } else {
-                    out.requests.push(UiRequest::Select(it.id));
-                    out.requests.push(UiRequest::Examine(it.id));
+                    self.examine_item(it.id, ctx, state, out);
                 }
             }
         }

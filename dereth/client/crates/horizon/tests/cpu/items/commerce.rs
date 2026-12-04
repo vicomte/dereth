@@ -191,3 +191,26 @@ fn a_right_click_on_a_row_of_the_vendors_stock_examines_its_item() {
         vec![UiRequest::Select(SWORD), UiRequest::Examine(SWORD)]
     );
 }
+
+#[test]
+fn an_alt_right_click_on_a_row_opens_a_read_only_examine_window_selecting_nothing() {
+    use dereth_horizon::ui::panels::WindowId;
+    let mut state = shopping(false, Vec::new(), Vec::new());
+    if let Some(shop) = state.shop.as_mut() {
+        shop.stock = vec![row(BREAD, "Bread"), row(SWORD, "Sword")];
+    }
+    let mut h = Harness::new(Default::default());
+    h.frame(&state);
+    h.frame(&state);
+    let rows = rows(&h);
+    h.input.alt = true;
+    // The game is asked about the item once, for the read-only window, and nothing is selected.
+    assert_eq!(
+        right_click(&mut h, &state, rows[1]),
+        vec![UiRequest::Examine(SWORD)]
+    );
+    assert!(h.ui.windows.is_open(WindowId::ExamineCopy(SWORD.0)));
+    assert!(!h.ui.windows.is_open(WindowId::Examine));
+    assert_eq!(h.ui.windows.examine_copies(), vec![SWORD]);
+    assert!(right_click(&mut h, &state, rows[1]).is_empty());
+}

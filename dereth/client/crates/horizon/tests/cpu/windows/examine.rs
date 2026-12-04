@@ -146,6 +146,72 @@ fn an_inscription_takes_several_lines_as_typed_and_is_sent_when_the_box_lets_go(
 }
 
 #[test]
+fn a_read_only_examine_window_leaves_the_examine_window_and_its_inscription_alone() {
+    use dereth_horizon::ui::game::{ExaminePane, Examined};
+    let item = |id: u32, title: &str| Examined {
+        id: ObjectId(id),
+        pane: ExaminePane::Item,
+        title: title.into(),
+        inscription_editable: true,
+        ..Examined::default()
+    };
+    let mut h = Harness::new(Default::default());
+    let mut state = selecting(1);
+    state.examine_opened = true;
+    state.examined = Some(item(1, "Sword"));
+    h.frame(&state);
+    state.examine_opened = false;
+
+    // An examination begun with Alt held in the world opens a read-only window on its object,
+    // and its selection is not followed by the examine window.
+    h.ui.windows.open_examine_copy(ObjectId(2));
+    let mut copied = selecting(2);
+    copied.examined = Some(item(1, "Sword"));
+    copied.examine_copies = vec![item(2, "Shield")];
+    let out = h.frame(&copied);
+    assert!(h.ui.windows.is_open(WindowId::ExamineCopy(2)));
+    assert!(h.ui.windows.is_open(WindowId::Examine));
+    assert!(
+        !out.requests.contains(&UiRequest::Examine(ObjectId(2))),
+        "{:?}",
+        out.requests
+    );
+    // Its examination was not one it asked for itself: the game's next is the main window's.
+    assert!(!h.ui.windows.take_copy_examination(ObjectId(2)));
+
+    // Its whole body is read only: a press anywhere in it writes nothing.
+    let w =
+        h.ui.windows
+            .rects(1.0)
+            .into_iter()
+            .find(|(id, _)| *id == WindowId::ExamineCopy(2))
+            .map(|(_, r)| r)
+            .expect("the read-only window is open");
+    h.move_to(w.x + 60.0, w.bottom() - 80.0);
+    h.press();
+    h.frame(&copied);
+    h.release();
+    h.input.chars = vec!['x'];
+    h.frame(&copied);
+    h.move_to(w.x + 60.0, w.y + 60.0);
+    h.press();
+    let sent = h.frame(&copied).requests;
+    assert!(
+        !sent
+            .iter()
+            .any(|r| matches!(r, UiRequest::SetInscription { .. })),
+        "{sent:?}"
+    );
+
+    // Closed, it is gone, and the examine window stays as it was.
+    h.release();
+    h.ui.windows.close(WindowId::ExamineCopy(2));
+    h.frame(&copied);
+    assert!(h.ui.windows.examine_copies().is_empty());
+    assert!(h.ui.windows.is_open(WindowId::Examine));
+}
+
+#[test]
 fn a_creature_is_examined_under_its_own_name_with_its_kind_beside_its_level() {
     use dereth_client_contract::snapshot::{GameSnapshot, ObjectSnapshot};
     use dereth_client_contract::view::AppraisalView;

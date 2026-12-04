@@ -342,8 +342,7 @@ impl Windows {
             );
             // A right-click examines the row's item, as it does an item in a pack.
             if let Some(i) = examined {
-                out.requests.push(UiRequest::Select(rows[i].item));
-                out.requests.push(UiRequest::Examine(rows[i].item));
+                self.examine_item(rows[i].item, ctx, state, out);
             }
             if let Some(i) = clicked {
                 self.vendor_selected = Some(rows[i].item);
