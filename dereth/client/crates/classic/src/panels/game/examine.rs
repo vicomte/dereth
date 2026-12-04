@@ -14,7 +14,14 @@ pub struct Examine {
     inscription_dirty: bool,
     inscription_focus: bool,
     scroll: i32,
+    /// The Alt-click copy ([`PEEK`]): it shows only the object it was opened on, from the
+    /// appraisal already held, and its one control is its close button. It sends nothing to the
+    /// game and leaves the main Examine window alone.
+    read_only: bool,
 }
+/// The read-only Examine windows an Alt-click opens beside the main one: the panel's id, and the
+/// start of each window's key (one window to an object).
+pub const PEEK: &str = "examine-peek";
 fn separator(f: &mut PanelFrame, y: i32) {
     image(f, 0x060012c5, rect(4, y, 275, 8), None, true, false);
     image(f, 0x060012c4, rect(279, y, 17, 8), None, false, false);
@@ -23,6 +30,23 @@ fn val<T: ToString>(v: Option<T>) -> String {
     v.map(|v| v.to_string()).unwrap_or_else(|| "???".into())
 }
 impl Examine {
+    /// The read-only copy of the window ([`PEEK`]).
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            read_only: true,
+            ..Self::default()
+        }
+    }
+    /// The object on show: the one the window was opened on, or for the main window, failing
+    /// that, the selection. The read-only copy never follows the selection.
+    fn shown(&self, g: &dyn GameView) -> Option<ObjectId> {
+        if self.read_only {
+            self.object
+        } else {
+            self.object.or_else(|| g.selected_object())
+        }
+    }
     fn commit_inscription(&mut self, ctx: &Context<'_>) -> Vec<PanelAction> {
         if !std::mem::take(&mut self.inscription_dirty) {
             return vec![];
@@ -52,7 +76,9 @@ impl Examine {
 }
 impl Panel for Examine {
     fn id(&self) -> &'static str {
-        if self.spell.is_some() {
+        if self.read_only {
+            PEEK
+        } else if self.spell.is_some() {
             "examine-spell"
         } else {
             "examine"
@@ -221,7 +247,7 @@ impl Panel for Examine {
             }
             return f;
         }
-        let Some(object) = self.object.or_else(|| g.selected_object()) else {
+        let Some(object) = self.shown(g) else {
             return f;
         };
         let appraisal = g.appraisal(object);
@@ -443,7 +469,7 @@ impl Panel for Examine {
                 false,
             );
             if a.inscribable {
-                let editable = can_inscribe(object, &a, g);
+                let editable = !self.read_only && can_inscribe(object, &a, g);
                 let contents = self
                     .inscription
                     .clone()
@@ -470,6 +496,7 @@ impl Panel for Examine {
                 editor.font = "15-6".into();
                 editor.color = DARK;
                 if scribe.is_empty()
+                    && !self.read_only
                     && !self.inscription_focus
                     && self.inscription.as_deref().unwrap_or("").is_empty()
                 {
@@ -503,6 +530,18 @@ impl Panel for Examine {
         f
     }
     fn event(&mut self, e: ControlEvent, ctx: &Context<'_>) -> Vec<PanelAction> {
+        if self.read_only {
+            // Read only: it closes and it scrolls its description, and nothing else. Closing
+            // cancels no appraisal, since the main window may be waiting on one.
+            match e {
+                ControlEvent::Activate(id) if id == "close" => return vec![PanelAction::Close],
+                ControlEvent::Scroll { id, value } if id == "description" => {
+                    self.scroll = value.max(0);
+                }
+                _ => {}
+            }
+            return vec![];
+        }
         match e {
             ControlEvent::Pointer {
                 x,
@@ -917,6 +956,60 @@ mod appraisal_tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn the_read_only_copy_shows_an_inscription_it_will_not_let_anyone_change() {
+        let view = View {
+            profile: AppraisalView {
+                inscribable: true,
+                owned_by_player: true,
+                scribe_name: Some("Aerin".into()),
+                inscription: Some("Original".into()),
+                ..Default::default()
+            },
+            live: Some((true, 0)),
+        };
+        with_context(&view, |ctx| {
+            let mut panel = Examine::read_only();
+            assert_eq!(panel.id(), PEEK);
+            // Opened on nothing, it does not follow the selection.
+            assert!(!panel
+                .frame(ctx)
+                .controls
+                .iter()
+                .any(|c| c.id == "inscription"));
+            panel.set_object(ObjectId(8));
+            let frame = panel.frame(ctx);
+            let editor = frame
+                .controls
+                .iter()
+                .find(|c| c.id == "inscription")
+                .unwrap();
+            assert!(!editor.enabled);
+            assert!(matches!(&editor.kind, ControlKind::Edit { text, .. } if text == "Original"));
+            for event in [
+                ControlEvent::Pointer {
+                    x: 10,
+                    y: 300,
+                    pressed: true,
+                },
+                ControlEvent::Edit {
+                    id: "inscription".into(),
+                    text: "New".into(),
+                },
+                ControlEvent::Commit {
+                    id: "inscription".into(),
+                },
+                ControlEvent::Activate("component:1".into()),
+            ] {
+                assert!(panel.event(event, ctx).is_empty());
+            }
+            assert_eq!(
+                panel.event(ControlEvent::Activate("close".into()), ctx),
+                vec![PanelAction::Close]
+            );
+        });
     }
 
     /// Behaviour: examine.pane.template-selects-character

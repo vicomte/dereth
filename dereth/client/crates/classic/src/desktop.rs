@@ -1,4 +1,5 @@
 //! Classic window lifetimes, modal callbacks and composition over the game viewport.
+use crate::panels::game::EXAMINE_PEEK;
 use crate::{control_host::ControlHost, panels::*, widgets::Input, Command, Screen};
 
 type Factory =
@@ -76,6 +77,13 @@ pub struct Desktop {
     /// The game's panels a plugin hides, by the names plugins give them: their windows are
     /// neither drawn nor take the pointer.
     retail_hidden: std::collections::BTreeSet<String>,
+    /// Whether Alt is held: a right click that examines then opens a read-only copy of the
+    /// Examine window ([`EXAMINE_PEEK`]) instead of the main one.
+    pub alt: bool,
+    /// The objects read-only Examine windows asked the game to appraise, oldest first, until the
+    /// game's examination of each starts: those examinations belong to them, not to the main
+    /// window.
+    pub peek_pending: Vec<ObjectId>,
 }
 impl Desktop {
     /// Whether a modal box is up.
@@ -651,6 +659,37 @@ impl Desktop {
             errors: vec![],
             modal_at: 0,
             retail_hidden: std::collections::BTreeSet::new(),
+            alt: false,
+            peek_pending: Vec::new(),
+        }
+    }
+    /// Open a read-only Examine window on `object`, or bring forward the one already on it. It
+    /// shows the appraisal the game already holds, and asks for one only when there is none, so
+    /// the main Examine window's own appraisal is never dropped or replaced.
+    pub fn open_peek(&mut self, object: ObjectId, context: &Context<'_>) {
+        if object.0 == 0 {
+            return;
+        }
+        if context.game.appraisal(object).is_none() && !self.peek_pending.contains(&object) {
+            self.requests.push(UiRequest::Examine(object));
+            self.peek_pending.push(object);
+        }
+        self.show_peek(object, context);
+    }
+    /// Open a read-only Examine window on `object`, or bring forward the one already on it,
+    /// asking the game for nothing.
+    pub fn show_peek(&mut self, object: ObjectId, context: &Context<'_>) {
+        self.open_object(&format!("{EXAMINE_PEEK}:{:08x}", object.0), object, context);
+    }
+    /// Whether the game's examination of `object`, just begun, is one a read-only Examine window
+    /// asked for. Asks made before it are answered too: the game started them first.
+    pub fn take_peek_examination(&mut self, object: ObjectId) -> bool {
+        match self.peek_pending.iter().position(|&o| o == object) {
+            Some(i) => {
+                self.peek_pending.drain(..=i);
+                true
+            }
+            None => false,
         }
     }
     /// Open panel `id` on `object` (or bring it forward and point it at `object`).
@@ -923,10 +962,13 @@ impl Desktop {
             },
         );
         let frame = crate::panels::era_frame(panel.as_mut(), context);
+        let peeks = self.windows.iter().filter(|w| is_peek(&w.key)).count();
         let (x, y) = if id == "help-chargen" {
             (2, 26)
         } else if id == "help-game" {
             (self.size.0 as i32 - 300, self.size.1 as i32 - 452)
+        } else if is_peek(id) {
+            peek_place(regions.right, frame.screen.width, peeks)
         } else if wide {
             (0, regions.bottom.y - frame.screen.height as i32)
         } else if frame.screen.width >= self.size.0 {
@@ -997,6 +1039,7 @@ impl Desktop {
         let bottom_width = self.bottom_width();
         let current = self.panel_context(context);
         let context = &current;
+        let mut peeks = 0;
         for w in &mut self.windows {
             let r = crate::panels::hud::regions_stretched(
                 size.0,
@@ -1023,6 +1066,9 @@ impl Desktop {
                 (2, 26)
             } else if w.key == "help-game" {
                 (size.0 as i32 - 300, size.1 as i32 - 452)
+            } else if is_peek(&w.key) {
+                peeks += 1;
+                peek_place(r.right, w.frame.screen.width, peeks - 1)
             } else if full {
                 (0, 0)
             } else if bottom {
@@ -1199,7 +1245,12 @@ impl Desktop {
                 }
                 PanelAction::OpenObject { id, object } => {
                     // Examining an object asks the server for its appraisal; the panel shows
-                    // "Receiving information..." until the answer arrives.
+                    // "Receiving information..." until the answer arrives. With Alt held the
+                    // read-only copy opens instead, and the main window is left as it is.
+                    if id == "examine" && self.alt {
+                        self.open_peek(object, context);
+                        continue;
+                    }
                     if id == "examine" && object.0 != 0 {
                         self.requests.push(UiRequest::Examine(object));
                     }
@@ -1714,8 +1765,21 @@ fn hides_window(panel: &str, key: &str) -> bool {
     }
 }
 
+/// Whether window `key` is a read-only Examine window.
+fn is_peek(key: &str) -> bool {
+    key.starts_with(EXAMINE_PEEK)
+}
+
+/// Where the read-only Examine window opened with `before` others already up stands: left of the
+/// side column, each a step further left and down than the one before, in a cycle of eight.
+fn peek_place(column: crate::widgets::Rect, width: u32, before: usize) -> (i32, i32) {
+    let step = 24 * i32::try_from(before % 8).unwrap_or(0);
+    (column.x - width as i32 - step, column.y + step)
+}
+
 fn right_pane(id: &str) -> bool {
     !crate::panels::pregame::IDS.contains(&id)
+        && !is_peek(id)
         && !matches!(
             id,
             "hud"
@@ -2078,6 +2142,90 @@ mod tests {
             assert!(!desktop.is_visible("first"));
             assert!(!desktop.is_open("first"));
             assert!(desktop.active_regions().0.is_empty());
+        });
+    }
+    #[test]
+    fn alt_examines_open_read_only_copies_beside_the_main_window_and_leave_it_alone() {
+        context_test(|c| {
+            let mut d = Desktop::new(crate::panels::factory, (800, 600));
+            let inv = d.open("inventory", c).unwrap();
+            let examine = |object| {
+                vec![PanelAction::OpenObject {
+                    id: "examine".into(),
+                    object: ObjectId(object),
+                }]
+            };
+            let copies = |d: &Desktop| {
+                d.windows
+                    .iter()
+                    .filter(|w| is_peek(&w.key))
+                    .map(|w| (w.token, w.x, w.y))
+                    .collect::<Vec<_>>()
+            };
+            d.apply(inv, examine(1), c);
+            assert_eq!(d.requests, vec![UiRequest::Examine(ObjectId(1))]);
+            d.requests.clear();
+            let main = d.windows.iter().find(|w| w.key == "examine").unwrap().token;
+            let main_x = d.windows.iter().find(|w| w.token == main).unwrap().x;
+
+            // Nothing is held about either object, so each copy asks for its own, and says the
+            // examination that starts is its own.
+            d.alt = true;
+            d.apply(inv, examine(2), c);
+            d.apply(inv, examine(3), c);
+            assert_eq!(
+                d.requests,
+                vec![
+                    UiRequest::Examine(ObjectId(2)),
+                    UiRequest::Examine(ObjectId(3))
+                ]
+            );
+            assert_eq!(d.peek_pending, vec![ObjectId(2), ObjectId(3)]);
+            d.requests.clear();
+            let open = copies(&d);
+            assert_eq!(open.len(), 2);
+            assert!(
+                d.is_visible("examine") && open.iter().all(|w| d.visible_tokens().contains(&w.0))
+            );
+            assert_ne!((open[0].1, open[0].2), (open[1].1, open[1].2));
+            assert!(open.iter().all(|w| w.1 + 300 <= main_x));
+
+            // A second look at an object a copy shows brings that copy forward, asking nothing.
+            d.apply(inv, examine(2), c);
+            assert!(d.requests.is_empty());
+            assert_eq!(copies(&d).len(), 2);
+            assert_eq!(d.focus, Some(open[0].0));
+
+            // The game started the examination of 3, so the ask for 2 before it was answered too;
+            // an examination nothing asked for is the main window's.
+            assert!(d.take_peek_examination(ObjectId(3)));
+            assert!(d.peek_pending.is_empty());
+            assert!(!d.take_peek_examination(ObjectId(2)));
+
+            // A copy's only control is its close button: closing it cancels no appraisal and
+            // leaves the main window and the other copy open.
+            d.dispatch(
+                open[0].0,
+                ControlEvent::Edit {
+                    id: "inscription".into(),
+                    text: "x".into(),
+                },
+                c,
+            );
+            d.dispatch(open[0].0, ControlEvent::Activate("close".into()), c);
+            assert!(d.requests.is_empty());
+            assert_eq!(copies(&d), vec![open[1]]);
+            assert!(d.is_visible("examine"));
+            assert_eq!(
+                d.windows.iter().find(|w| w.key == "examine").unwrap().token,
+                main
+            );
+
+            // Closing the main window leaves an open copy alone, too.
+            d.alt = false;
+            d.apply(inv, examine(4), c);
+            d.close("examine", c);
+            assert_eq!(copies(&d), vec![open[1]]);
         });
     }
     #[test]

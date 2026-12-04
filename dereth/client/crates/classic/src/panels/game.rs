@@ -6,6 +6,7 @@ mod items;
 mod magic;
 mod research;
 mod systems;
+pub use examine::PEEK as EXAMINE_PEEK;
 pub use magic::research_on;
 mod shortcuts;
 mod stats;
@@ -28,6 +29,7 @@ pub fn make(id: &str) -> Option<Box<dyn Panel>> {
         "examine" | "examine-item" | "examine-creature" | "examine-character" | "examine-spell" => {
             Box::new(examine::Examine::default())
         }
+        _ if id.starts_with(examine::PEEK) => Box::new(examine::Examine::read_only()),
         "shortcuts" => Box::new(shortcuts::Shortcuts),
         "spell-favorites" => Box::new(shortcuts::Favorites::default()),
         _ => return None,
