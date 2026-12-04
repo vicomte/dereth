@@ -87,6 +87,8 @@ pub struct ClassicUi {
     chat_filter: u64,
     examine_seen: Option<(ObjectId, u64)>,
     examine_open: Option<ObjectId>,
+    /// An examination begun with Alt held, for the read-only Examine window.
+    examine_peek: Option<ObjectId>,
     stretch_saved: Option<u32>,
     target_commands: Vec<crate::Command>,
     leave_target_after_click: bool,
@@ -237,6 +239,7 @@ impl ClassicUi {
             chat_filter: dereth_client_contract::options::sheet::MAIN_WINDOW_DEFAULT_FILTER,
             examine_seen: None,
             examine_open: None,
+            examine_peek: None,
             stretch_saved: None,
             target_commands: Vec::new(),
             leave_target_after_click: false,
@@ -550,6 +553,7 @@ impl ClassicUi {
                 }
                 HostEvent::ModifiersChanged { alt } => {
                     self.alt = *alt;
+                    self.desktop.alt = self.alt;
                     None
                 }
                 HostEvent::KeyboardInput { key, pressed, text } => {
@@ -658,6 +662,7 @@ impl ClassicUi {
             0x12 | 0xA4 | 0xA5 => self.alt = pressed,
             _ => {}
         }
+        self.desktop.alt = self.alt;
         // Alt+Enter goes neither to the bindings nor to the interface: the window switches
         // between a window and full screen.
         if self.alt && vk == 0x0D {
@@ -923,6 +928,7 @@ impl ClassicUi {
         self.shift = false;
         self.ctrl = false;
         self.alt = false;
+        self.desktop.alt = false;
         if let Some(bindings) = &mut self.bindings {
             let result = bindings.focus_lost();
             self.key_outcome(cx, result);
@@ -1928,11 +1934,19 @@ impl ClassicUi {
             )
         };
         // Every examination the shared runtime starts (the identify key, the examine cursor, a
-        // click in the world) opens the classic examination panel on its object.
+        // click in the world) opens the classic examination panel on its object; one begun with
+        // Alt held opens the read-only copy instead, and one the read-only copy asked for itself
+        // opens nothing more.
         if examine != self.examine_seen {
             self.examine_seen = examine;
             if let Some((object, _)) = examine {
-                self.examine_open = Some(object);
+                if !self.desktop.take_peek_examination(object) {
+                    if self.alt {
+                        self.examine_peek = Some(object);
+                    } else {
+                        self.examine_open = Some(object);
+                    }
+                }
             }
         }
         self.classic.reply_targets = cx.hud().reply_targets(cx.model());
@@ -2058,6 +2072,9 @@ impl ClassicUi {
             }
             if let Some(object) = self.examine_open.take() {
                 self.desktop.open_object("examine", object, &context);
+            }
+            if let Some(object) = self.examine_peek.take() {
+                self.desktop.show_peek(object, &context);
             }
             // A book opens each time the server opens it; the vendor and trade windows show while
             // the game holds an open shop or trade.
